@@ -1,52 +1,36 @@
 # paged-engine
 
-A zero-allocation C++20 LLM inference serving control plane implementing PagedAttention-style KV-cache management, Copy-on-Write (CoW) reference counting, continuous batching, chunked prefill, and LIFO preemption.
+A zero-dependency, pure C++20 **LLM serving control plane** implementing PagedAttention-style block management (`BlockPool` with reference counting & lazy Copy-on-Write), zero-allocation request state (`Request`), and a continuous batching + chunked prefill `Scheduler` with LIFO preemption.
 
-Built from scratch with zero external dependencies to study and benchmark core inference-engine scheduling mechanics.
-
-## Benchmark Results
-
-**Workload:** 200 deterministic mixed requests (`seed = 42`) — 80% short interactive requests (prompt 16–64, output 8–32) and 20% heavy long-prefill requests (prompt 256–512, output 16–48).  
-**Config:** `max_num_batched_tokens = 256`, `max_num_seqs = 16`, `block_size = 16`, `num_blocks = 512`.  
-**Environment:** Windows 11, 8 GB RAM, `g++ 16.2.0 -std=c++20 -O2`.
-
-| Scheduler | Steps | Tok Util | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | Preempts |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Static Batching (Baseline) | 635 | 16.7% | 227.0 | 394.0 | 1.0 | 1.0 | 0 |
-| **paged-engine (Cont. + Chunked)** | **313** | **34.0%** | **41.0** | **67.0** | **1.0** | **1.0** | **0** |
-
-* **2.03x** fewer scheduling steps (throughput speedup)
-* **2.04x** higher average token-budget utilization (`16.7% → 34.0%`)
-* **5.5x** lower TTFT p50 (`227.0 → 41.0` steps)
-* **5.9x** lower TTFT p99 (`394.0 → 67.0` steps)
-
-> **Honest limitation:** Latency is measured in simulated scheduler iterations, not GPU wall-clock milliseconds. On real GPU hardware, a step packed with a large prefill chunk takes longer than a decode-only step, so ITL p99 depends on tuning `max_num_batched_tokens`.
+Decoupled from model execution: `paged-engine` manages **integers and state transitions only** (zero floats, zero tensor math). It plugs directly into [`cpuinfer`](https://github.com/sajaljn26/cpuinfer) as the execution data plane for real **Qwen3-0.6B (`Q8_0`)** inference.
 
 ## Architecture
 
 | File | Responsibility |
 | :--- | :--- |
-| `include/block_pool.hpp` | $O(1)$ slab/free-list KV block allocator with flat `ref_counts_` array and Copy-on-Write (`cow_if_shared`) |
-| `include/request.hpp` | Request state machine (`Waiting` / `Running` / `Finished`), logical-to-physical `block_table`, and unified `num_computed_tokens` cursor |
-| `include/scheduler.hpp` | Continuous batching loop: prioritizes `running_`, refills leftover token budget from `waiting_` via chunked prefill, and evicts LIFO on block exhaustion |
-| `bench/bench_scheduler.cpp` | Reproducible harness comparing `paged-engine` against naive static batching |
-| `tests/` | Unit tests for `BlockPool` CoW/ref-counting, `Request`, chunked prefill, and preemption |
+| `include/block_pool.hpp` | O(1) free-list allocator (`free_list_`), `ref_counts_`, `retain()`, `release()`, and `cow_if_shared()` returning `CowResult` |
+| `include/request.hpp` | `Request` state machine (`Waiting` / `Running` / `Finished`), `block_table`, `num_computed_tokens` cursor, and pre-reserved `output_tokens` (zero-malloc decode) |
+| `include/scheduler.hpp` | Continuous batching & chunked prefill `Scheduler` with LIFO preemption, zero-alloc `scratch_output_`, and `SchedulerMetrics` |
 
-## Quickstart
+## Control Plane vs. Data Plane
 
-Compile and run with any C++20 compiler (tested with MSYS2 `g++ 16.2.0` on Windows PowerShell):
+| Layer | Repository | Responsibility |
+| :--- | :--- | :--- |
+| **Control Plane** | `paged-engine` (this repo) | Owns `BlockId`, `free_list_`, `ref_counts_`, `Request`, and `Scheduler`. Called only on state transitions (`allocate`, `retain`, `cow_if_shared`, `release`). |
+| **Data Plane** | [`cpuinfer`](https://github.com/sajaljn26/cpuinfer) | Owns `Q8_0` weights (~639 MB), 28-layer `Qwen3-0.6B` math, and raw `k_pool_` / `v_pool_` float arrays. |
 
-```powershell
-# Unit tests
-g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -Iinclude tests/test_block_pool.cpp -o test_block_pool.exe
-.\test_block_pool.exe
+## End-to-End Integration with `cpuinfer` (Qwen3-0.6B)
 
-g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -Iinclude tests/test_request.cpp -o test_request.exe
-.\test_request.exe
+`paged-engine` headers are compiled directly into `cpuinfer` via `-I..\paged-engine\include` with no IPC or shared library overhead.
 
-g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -Iinclude tests/test_scheduler.cpp -o test_scheduler.exe
-.\test_scheduler.exe
+### 1. Continuous Batching & Chunked Prefill (`scheduled_serve.cpp`)
 
-# Benchmark
-g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -Iinclude bench/bench_scheduler.cpp -o bench_scheduler.exe
-.\bench_scheduler.exe
+`paged_engine::Scheduler` drives `Qwen3-0.6B` with `max_num_batched_tokens = 4`, `block_size = 4`, `num_blocks = 12`:
+
+```text
+step 0: [req=1 prefill n=4]                       (free=11)
+step 1: [req=1 prefill n=1] [req=2 prefill n=3]   (free=9)
+step 2: [req=1 decode  n=1] [req=2 prefill n=2]   (free=8)
+step 3: [req=1 decode  n=1] [req=2 decode  n=1]   (free=8)
+step 4: [req=1 decode  n=1] [req=2 decode  n=1]   (free=10)
+step 5: [req=2 decode  n=1]                       (free=12)
